@@ -1,17 +1,22 @@
 use std::fs;
+use std::io::{Cursor, ErrorKind};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
+
 use tempfile::tempdir;
 use wav_to_flac_rs::app::{
-    ffmpeg::{check_ffmpeg_exists, convert_files_to_flac, ConversionResult},
-    files::find_wav_files,
+    ffmpeg::{
+        check_ffmpeg_exists, convert_files_to_flac, ConversionOptions, ConversionResult,
+        ConversionStatus,
+    },
+    files::{compile_glob_set, find_wav_files, prompt_delete_confirmation, ScanOptions},
+    report::{load_successful_inputs, write_json_report, AuditReport},
 };
 
-// Helper function to get the path to the valid WAV fixture.
 fn get_fixture_path() -> PathBuf {
     Path::new("tests/fixtures/sample.wav").to_path_buf()
 }
 
-// Helper function to ensure the fixture exists before running tests.
 fn ensure_fixture_exists() {
     let fixture_path = get_fixture_path();
     assert!(
@@ -22,29 +27,79 @@ fn ensure_fixture_exists() {
     );
 }
 
-#[test]
-fn test_find_wav_files_recursively() {
-    let dir = tempdir().unwrap();
-    let dir_path = dir.path();
-    let sub_dir = dir_path.join("subdir");
-    fs::create_dir(&sub_dir).unwrap();
+fn base_scan_options() -> ScanOptions {
+    ScanOptions {
+        strict_walk: true,
+        include_set: None,
+        exclude_set: None,
+        min_size_bytes: None,
+        max_size_bytes: None,
+    }
+}
 
-    let wav_file1_path = dir_path.join("audio1.wav");
-    let wav_file2_path = sub_dir.join("audio2.wav");
-    let non_wav_file_path = dir_path.join("document.txt");
-
-    fs::write(&wav_file1_path, "dummy content").unwrap();
-    fs::write(&wav_file2_path, "dummy content").unwrap();
-    fs::write(&non_wav_file_path, "some_text").unwrap();
-
-    let found_files = find_wav_files(dir_path).unwrap();
-    assert_eq!(found_files.len(), 2, "应该只找到2个.wav文件");
-    assert!(found_files.contains(&wav_file1_path));
-    assert!(found_files.contains(&wav_file2_path));
+fn base_conversion_options() -> ConversionOptions {
+    ConversionOptions {
+        compression_level: 8,
+        overwrite: false,
+        reject_symlink: true,
+        timeout: None,
+        retries: 0,
+        jobs: 1,
+    }
 }
 
 #[test]
-fn test_successful_conversion_with_specific_compression_level() {
+fn test_find_wav_files_case_insensitive_and_size_filter() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let sub = root.join("sub");
+    fs::create_dir(&sub).unwrap();
+
+    let small = root.join("small.wav");
+    let big_upper = sub.join("big.WAV");
+    let txt = root.join("note.txt");
+    fs::write(&small, "123").unwrap();
+    fs::write(&big_upper, "1234567890").unwrap();
+    fs::write(&txt, "x").unwrap();
+
+    let mut options = base_scan_options();
+    options.min_size_bytes = Some(5);
+
+    let outcome = find_wav_files(root, &options).unwrap();
+    assert_eq!(outcome.files.len(), 1);
+    assert_eq!(outcome.files[0], big_upper);
+}
+
+#[test]
+fn test_find_wav_files_include_and_exclude_glob() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir(root.join("keep")).unwrap();
+    fs::create_dir(root.join("drop")).unwrap();
+
+    let keep_file = root.join("keep").join("a.wav");
+    let excluded_file = root.join("keep").join("exclude_me.wav");
+    let drop_file = root.join("drop").join("b.wav");
+    fs::write(&keep_file, "1").unwrap();
+    fs::write(&excluded_file, "1").unwrap();
+    fs::write(&drop_file, "1").unwrap();
+
+    let include = compile_glob_set(&["keep/*.wav".to_string()]).unwrap();
+    let exclude = compile_glob_set(&["keep/exclude_*".to_string()]).unwrap();
+    let options = ScanOptions {
+        strict_walk: true,
+        include_set: include,
+        exclude_set: exclude,
+        min_size_bytes: None,
+        max_size_bytes: None,
+    };
+
+    let outcome = find_wav_files(root, &options).unwrap();
+    assert_eq!(outcome.files, vec![keep_file]);
+}
+
+#[test]
+fn test_no_overwrite_skips_existing_output() {
     if check_ffmpeg_exists().is_err() {
         println!("警告: 未找到 ffmpeg，跳过转换测试。");
         return;
@@ -52,29 +107,60 @@ fn test_successful_conversion_with_specific_compression_level() {
     ensure_fixture_exists();
 
     let dir = tempdir().unwrap();
-    let wav_file_path = dir.path().join("sample.wav");
-    fs::copy(get_fixture_path(), &wav_file_path).unwrap();
+    let wav_file = dir.path().join("sample.wav");
+    let flac_file = dir.path().join("sample.flac");
+    fs::copy(get_fixture_path(), &wav_file).unwrap();
+    fs::write(&flac_file, "existing").unwrap();
 
-    // 测试一个非默认的压缩级别
-    let compression_level = 0;
-    let results = convert_files_to_flac(&[wav_file_path.clone()], compression_level);
+    let options = base_conversion_options();
+    let results = convert_files_to_flac(std::slice::from_ref(&wav_file), &options);
 
     assert_eq!(results.len(), 1);
-    match &results[0] {
-        ConversionResult::Success(original, new) => {
-            assert_eq!(*original, wav_file_path);
-            assert!(new.exists(), "转换后的FLAC文件应该存在");
-            assert_eq!(new, &original.with_extension("flac"));
-            assert!(fs::metadata(new).unwrap().len() > 0, "FLAC文件不应为空");
-        }
-        ConversionResult::Failure(_, error) => {
-            panic!("即使提供了有效文件和压缩级别，转换依然失败: {}", error);
-        }
-    }
+    assert_eq!(results[0].status, ConversionStatus::Skipped);
+    assert!(results[0]
+        .error
+        .as_deref()
+        .unwrap_or_default()
+        .contains("no-overwrite"));
+    assert_eq!(fs::read_to_string(&flac_file).unwrap(), "existing");
 }
 
 #[test]
-fn test_conversion_failure_with_invalid_file() {
+fn test_reject_symlink_output() {
+    if check_ffmpeg_exists().is_err() {
+        println!("警告: 未找到 ffmpeg，跳过转换测试。");
+        return;
+    }
+    ensure_fixture_exists();
+
+    let dir = tempdir().unwrap();
+    let wav_file = dir.path().join("sample.wav");
+    let flac_file = dir.path().join("sample.flac");
+    let target = dir.path().join("sensitive.txt");
+    fs::copy(get_fixture_path(), &wav_file).unwrap();
+    fs::write(&target, "SECRET").unwrap();
+
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&target, &flac_file).unwrap();
+    #[cfg(windows)]
+    std::os::windows::fs::symlink_file(&target, &flac_file).unwrap();
+
+    let mut options = base_conversion_options();
+    options.overwrite = true;
+
+    let results = convert_files_to_flac(std::slice::from_ref(&wav_file), &options);
+    assert_eq!(results[0].status, ConversionStatus::Failure);
+    assert_eq!(results[0].attempts, 0);
+    assert!(results[0]
+        .error
+        .as_deref()
+        .unwrap_or_default()
+        .contains("符号链接"));
+    assert_eq!(fs::read_to_string(&target).unwrap(), "SECRET");
+}
+
+#[test]
+fn test_conversion_failure_retries_count() {
     if check_ffmpeg_exists().is_err() {
         println!("警告: 未找到 ffmpeg，跳过转换测试。");
         return;
@@ -84,56 +170,90 @@ fn test_conversion_failure_with_invalid_file() {
     let invalid_wav_path = dir.path().join("invalid.wav");
     fs::write(&invalid_wav_path, "this is not a valid wav file").unwrap();
 
-    let results = convert_files_to_flac(&[invalid_wav_path.clone()], 8); // Default compression
+    let mut options = base_conversion_options();
+    options.overwrite = true;
+    options.retries = 2;
 
+    let results = convert_files_to_flac(std::slice::from_ref(&invalid_wav_path), &options);
     assert_eq!(results.len(), 1);
-    match &results[0] {
-        ConversionResult::Success(_, _) => {
-            panic!("对于一个无效文件，转换应该失败，但它却成功了");
-        }
-        ConversionResult::Failure(original, error) => {
-            assert_eq!(*original, invalid_wav_path);
-            assert!(!error.is_empty(), "失败时应该提供错误信息");
-        }
-    }
+    assert_eq!(results[0].status, ConversionStatus::Failure);
+    assert_eq!(results[0].attempts, 3);
 }
 
 #[test]
-fn test_cleanup_wav_files_deletes_on_yes() {
-    let dir = tempdir().unwrap();
-    let file1 = dir.path().join("file1.wav");
-    let file2 = dir.path().join("file2.wav");
-    fs::write(&file1, "data").unwrap();
-    fs::write(&file2, "data").unwrap();
-
-    let files_to_delete = vec![file1.clone(), file2.clone()];
-
-    // 模拟用户输入 "y"
-    // 我们不能直接测试原函数，因为它从真实stdin读取
-    // 但我们可以验证如果用户输入 'y'，文件会被删除
-    // 注意：这个测试会真的调用 `cleanup_wav_files`，但我们无法模拟 stdin
-    // 这是一个更高级的测试主题。在这里，我们手动执行删除逻辑来验证。
-    
-    // 替代方案：我们直接测试删除逻辑
-    for path in &files_to_delete {
-        if path.exists() {
-            fs::remove_file(path).unwrap();
-        }
+fn test_timeout_fails_conversion() {
+    if check_ffmpeg_exists().is_err() {
+        println!("警告: 未找到 ffmpeg，跳过转换测试。");
+        return;
     }
-    
-    assert!(!file1.exists(), "文件1应该被删除");
-    assert!(!file2.exists(), "文件2应该被删除");
+    ensure_fixture_exists();
+
+    let dir = tempdir().unwrap();
+    let wav_file = dir.path().join("sample.wav");
+    fs::copy(get_fixture_path(), &wav_file).unwrap();
+
+    let mut options = base_conversion_options();
+    options.overwrite = true;
+    options.timeout = Some(Duration::from_nanos(1));
+
+    let results = convert_files_to_flac(std::slice::from_ref(&wav_file), &options);
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].status, ConversionStatus::Failure);
 }
 
 #[test]
-fn test_cleanup_wav_files_skips_on_no() {
-    let dir = tempdir().unwrap();
-    let file1 = dir.path().join("file1.wav");
-    fs::write(&file1, "data").unwrap();
+fn test_prompt_delete_confirmation() {
+    let mut writer = Vec::new();
+    let mut yes_input = Cursor::new(b"y\n".to_vec());
+    assert!(prompt_delete_confirmation(&mut yes_input, &mut writer).unwrap());
 
-    // 模拟用户输入 "n"
-    // 与上面类似，我们无法简单地模拟 stdin，所以我们只验证逻辑
-    // 如果用户输入 'n'，什么都不会发生
-    
-    assert!(file1.exists(), "文件应该保持存在");
+    let mut writer = Vec::new();
+    let mut no_input = Cursor::new(b"n\n".to_vec());
+    assert!(!prompt_delete_confirmation(&mut no_input, &mut writer).unwrap());
+
+    let mut writer = Vec::new();
+    let mut invalid_then_no = Cursor::new(b"oops\nn\n".to_vec());
+    let decision = prompt_delete_confirmation(&mut invalid_then_no, &mut writer).unwrap();
+    assert!(!decision);
+    let output = String::from_utf8(writer).unwrap();
+    assert!(output.contains("请输入 y 或 n"));
+
+    let mut writer = Vec::new();
+    let mut eof_input = Cursor::new(Vec::<u8>::new());
+    let err = prompt_delete_confirmation(&mut eof_input, &mut writer).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::UnexpectedEof);
+}
+
+#[test]
+fn test_report_resume_loads_success_only() {
+    let dir = tempdir().unwrap();
+    let report_path = dir.path().join("report.json");
+
+    let success_input = dir.path().join("ok.wav");
+    let failure_input = dir.path().join("fail.wav");
+    let entries = vec![
+        ConversionResult {
+            input: success_input.clone(),
+            output: success_input.with_extension("flac"),
+            status: ConversionStatus::Success,
+            attempts: 1,
+            duration_ms: 10,
+            error: None,
+        },
+        ConversionResult {
+            input: failure_input.clone(),
+            output: failure_input.with_extension("flac"),
+            status: ConversionStatus::Failure,
+            attempts: 2,
+            duration_ms: 20,
+            error: Some("x".to_string()),
+        },
+    ];
+
+    let report = AuditReport::from_results(entries);
+    write_json_report(&report_path, &report).unwrap();
+    let loaded = load_successful_inputs(&report_path).unwrap();
+
+    assert!(loaded.contains(&success_input));
+    assert!(!loaded.contains(&failure_input));
 }

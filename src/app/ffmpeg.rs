@@ -1,44 +1,49 @@
-
 //! # FFmpeg 交互模块
-//! 
-//! 封装了所有与 `ffmpeg` 命令行工具的直接交互。
-//! 包括检查 `ffmpeg` 是否存在以及执行文件格式转换。
+//!
+//! 封装 FFmpeg 调用、重试、超时与并发控制。
 
-use std::path::PathBuf;
+use std::fs;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
 use indicatif::{ParallelProgressIterator, ProgressBar, ProgressStyle};
 use log::{debug, error, info};
 use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
+use wait_timeout::ChildExt;
+
 use crate::app::error::AppError;
 
-/// 定义转换操作的结果。
-///
-/// 在并行处理中，每个任务都可能成功或失败。这个枚举用于从所有并行任务中
-/// 收集并区分这两种结果。
-#[derive(Debug)]
-pub enum ConversionResult {
-    /// 表示转换成功。
-    /// 包含原始文件路径和新生成的文件路径。
-    Success(PathBuf, PathBuf),
-    /// 表示转换失败。
-    /// 包含试图转换的原始文件路径和一条描述失败原因的错误信息字符串。
-    Failure(PathBuf, String),
+#[derive(Debug, Clone)]
+pub struct ConversionOptions {
+    pub compression_level: u8,
+    pub overwrite: bool,
+    pub reject_symlink: bool,
+    pub timeout: Option<Duration>,
+    pub retries: u32,
+    pub jobs: usize,
 }
 
-/// 检查系统中 `ffmpeg` 命令是否可用。
-///
-/// # 返回
-///
-/// * `Ok(())`: 如果 `ffmpeg -version` 命令成功执行。
-/// * `Err(AppError::FfmpegNotFound)`: 如果命令无法执行或未找到。
-///
-/// # 实现
-///
-/// - 通过 `Command::new("ffmpeg").arg("-version")` 构建一个命令。
-/// - `stdout(Stdio::null())` 和 `stderr(Stdio::null())` 用于丢弃 `ffmpeg` 的正常输出，
-///   我们只关心它是否能成功执行。
-/// - `.status()` 执行命令并等待其完成，返回一个 `ExitStatus`。
-/// - `match status { Ok(s) if s.success() => ... }` 检查命令是否被成功找到并以状态码 0 退出。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConversionStatus {
+    Success,
+    Failure,
+    Skipped,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConversionResult {
+    pub input: PathBuf,
+    pub output: PathBuf,
+    pub status: ConversionStatus,
+    pub attempts: u32,
+    pub duration_ms: u128,
+    pub error: Option<String>,
+}
+
 pub fn check_ffmpeg_exists() -> Result<(), AppError> {
     info!("正在检查 FFmpeg 环境...");
     let status = Command::new("ffmpeg")
@@ -59,78 +64,191 @@ pub fn check_ffmpeg_exists() -> Result<(), AppError> {
     }
 }
 
-/// 使用 Rayon 并行地将 `.wav` 文件列表转换为 `.flac` 格式。
-///
-/// # 参数
-///
-/// * `files`: 一个包含所有待转换 `.wav` 文件路径的切片。
-/// * `compression_level`: 用户指定的 FLAC 压缩级别 (0-12)。
-///
-/// # 返回
-///
-/// * `Vec<ConversionResult>`: 一个包含每个文件转换结果的向量。
-///
-/// # 实现
-///
-/// - **进度条**: 使用 `indicatif` 创建并配置一个美观的进度条。
-/// - **并行迭代**: `files.par_iter()` 由 `rayon` 提供，它返回一个并行迭代器，
-///   使得后续的 `.map()` 操作可以在多个 CPU 核心上同时进行。
-/// - **进度条集成**: `.progress_with(pb)` 是 `indicatif` 与 `rayon` 的集成功能，
-///   它会自动在每次迭代时更新进度条。
-/// - **FFmpeg 命令构建**: 
-///   - `-i input.wav`: 指定输入文件。
-///   - `-y`: 如果输出文件已存在，则自动覆盖，无需交互。
-///   - `-hide_banner`: 隐藏 `ffmpeg` 启动时打印的版本和编译信息。
-///   - `-loglevel error`: 只显示错误信息，保持输出干净。
-///   - `-map_metadata 0`: 从第一个输入文件（索引为0）复制所有元数据到输出文件。
-///   - `-c:a flac`: 明确指定使用 `flac` 音频编码器。
-///   - `-compression_level N`: 设置 FLAC 的压缩级别。
-/// - **结果收集**: `.collect()` 将所有并行任务返回的 `ConversionResult` 收集到一个向量中。
-pub fn convert_files_to_flac(files: &[PathBuf], compression_level: u8) -> Vec<ConversionResult> {
-    info!("\n--- 开始并行转换 (利用所有CPU核心) ---");
+pub fn convert_files_to_flac(
+    files: &[PathBuf],
+    options: &ConversionOptions,
+) -> Vec<ConversionResult> {
+    info!("\n--- 开始并行转换 (jobs: {}) ---", options.jobs);
+
     let pb = ProgressBar::new(files.len() as u64);
-    pb.set_style(ProgressStyle::default_bar()
-        .template("{spinner:.green} [{elapsed_precise}] [{bar:40.cyan/blue}] {pos}/{len} ({percent}%)")
-        .unwrap()
-        .progress_chars("#>-"));
+    pb.set_style(
+        ProgressStyle::default_bar()
+            .template("{spinner:.green} [{elapsed_precise}] [{bar:40.cyan/blue}] {pos}/{len} ({percent}%)")
+            .unwrap()
+            .progress_chars("#>-"),
+    );
 
-    let level_str = compression_level.to_string();
+    match rayon::ThreadPoolBuilder::new()
+        .num_threads(options.jobs)
+        .build()
+    {
+        Ok(pool) => pool.install(|| {
+            files
+                .par_iter()
+                .progress_with(pb)
+                .map(|input_path| convert_one_file(input_path, options))
+                .collect()
+        }),
+        Err(e) => {
+            error!("创建线程池失败（{}），回退到全局线程池。", e);
+            files
+                .par_iter()
+                .progress_with(pb)
+                .map(|input_path| convert_one_file(input_path, options))
+                .collect()
+        }
+    }
+}
 
-    files.par_iter()
-        .progress_with(pb)
-        .map(|input_path| {
-            let output_path = input_path.with_extension("flac");
-            debug!("准备转换: {} -> {} (压缩级别: {})", input_path.display(), output_path.display(), &level_str);
+fn convert_one_file(input_path: &Path, options: &ConversionOptions) -> ConversionResult {
+    let output_path = input_path.with_extension("flac");
+    let start = Instant::now();
 
-            let output = Command::new("ffmpeg")
-                .arg("-i")
-                .arg(input_path)
-                .arg("-y")
-                .arg("-hide_banner")
-                .arg("-loglevel")
-                .arg("error")
-                .arg("-map_metadata")
-                .arg("0")
-                .arg("-c:a")
-                .arg("flac")
-                .arg("-compression_level")
-                .arg(&level_str)
-                .arg(&output_path)
-                .output();
+    if options.reject_symlink {
+        match fs::symlink_metadata(&output_path) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return ConversionResult {
+                    input: input_path.to_path_buf(),
+                    output: output_path,
+                    status: ConversionStatus::Failure,
+                    attempts: 0,
+                    duration_ms: start.elapsed().as_millis(),
+                    error: Some("输出路径是符号链接，已拒绝写入".to_string()),
+                };
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return ConversionResult {
+                    input: input_path.to_path_buf(),
+                    output: output_path,
+                    status: ConversionStatus::Failure,
+                    attempts: 0,
+                    duration_ms: start.elapsed().as_millis(),
+                    error: Some(format!("读取输出路径元数据失败: {err}")),
+                };
+            }
+        }
+    }
 
-            match output {
-                Ok(out) => {
-                    if out.status.success() {
-                        ConversionResult::Success(input_path.clone(), output_path)
-                    } else {
-                        let error_message = String::from_utf8_lossy(&out.stderr).to_string();
-                        ConversionResult::Failure(input_path.clone(), error_message)
-                    }
-                }
-                Err(e) => {
-                    ConversionResult::Failure(input_path.clone(), e.to_string())
+    if !options.overwrite && output_path.exists() {
+        return ConversionResult {
+            input: input_path.to_path_buf(),
+            output: output_path,
+            status: ConversionStatus::Skipped,
+            attempts: 0,
+            duration_ms: start.elapsed().as_millis(),
+            error: Some("输出文件已存在（no-overwrite）".to_string()),
+        };
+    }
+
+    let max_attempts = options.retries.saturating_add(1);
+    let mut last_error: Option<String> = None;
+
+    for attempt in 1..=max_attempts {
+        debug!(
+            "准备转换: {} -> {} (压缩级别: {}, attempt: {attempt}/{max_attempts})",
+            input_path.display(),
+            output_path.display(),
+            options.compression_level
+        );
+
+        match run_ffmpeg_once(input_path, &output_path, options) {
+            Ok(()) => {
+                return ConversionResult {
+                    input: input_path.to_path_buf(),
+                    output: output_path,
+                    status: ConversionStatus::Success,
+                    attempts: attempt,
+                    duration_ms: start.elapsed().as_millis(),
+                    error: None,
+                };
+            }
+            Err(err) => {
+                last_error = Some(err);
+                if attempt < max_attempts {
+                    debug!(
+                        "转换失败，将重试: {} (attempt: {attempt}/{max_attempts})",
+                        input_path.display()
+                    );
                 }
             }
-        })
-        .collect()
+        }
+    }
+
+    ConversionResult {
+        input: input_path.to_path_buf(),
+        output: output_path,
+        status: ConversionStatus::Failure,
+        attempts: max_attempts,
+        duration_ms: start.elapsed().as_millis(),
+        error: last_error,
+    }
+}
+
+fn run_ffmpeg_once(
+    input_path: &Path,
+    output_path: &Path,
+    options: &ConversionOptions,
+) -> Result<(), String> {
+    let overwrite_flag = if options.overwrite { "-y" } else { "-n" };
+    let level_str = options.compression_level.to_string();
+
+    let mut child = Command::new("ffmpeg")
+        .arg("-i")
+        .arg(input_path)
+        .arg(overwrite_flag)
+        .arg("-hide_banner")
+        .arg("-loglevel")
+        .arg("error")
+        .arg("-map_metadata")
+        .arg("0")
+        .arg("-c:a")
+        .arg("flac")
+        .arg("-compression_level")
+        .arg(level_str)
+        .arg(output_path)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("启动 ffmpeg 失败: {e}"))?;
+
+    let status = if let Some(timeout) = options.timeout {
+        match child
+            .wait_timeout(timeout)
+            .map_err(|e| format!("等待 ffmpeg 失败: {e}"))?
+        {
+            Some(status) => status,
+            None => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let mut stderr_text = String::new();
+                if let Some(mut stderr) = child.stderr.take() {
+                    let _ = stderr.read_to_string(&mut stderr_text);
+                }
+                let timeout_msg = format!("ffmpeg 超时（>{} 秒）", timeout.as_secs());
+                if stderr_text.trim().is_empty() {
+                    return Err(timeout_msg);
+                }
+                return Err(format!("{timeout_msg}; stderr: {}", stderr_text.trim()));
+            }
+        }
+    } else {
+        child.wait().map_err(|e| format!("等待 ffmpeg 失败: {e}"))?
+    };
+
+    let mut stderr_text = String::new();
+    if let Some(mut stderr) = child.stderr.take() {
+        let _ = stderr.read_to_string(&mut stderr_text);
+    }
+
+    if status.success() {
+        return Ok(());
+    }
+
+    if stderr_text.trim().is_empty() {
+        Err(format!("ffmpeg 非零退出: {status}"))
+    } else {
+        Err(stderr_text.trim().to_string())
+    }
 }

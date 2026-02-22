@@ -1,89 +1,128 @@
 # WAV to FLAC Converter Pro
 
-一个高效、可靠的命令行工具，用于将 `.wav` 音频文件批量转换为 `.flac` 无损格式。利用所有可用的 CPU 核心进行并行处理，以实现最快的转换速度。
+一个批量将 `.wav` 转为 `.flac` 的命令行工具，默认启用安全策略，支持并行转换、超时/重试、过滤、审计报告和断点续跑。
 
-## ✨ 功能特性
+## 功能概览
 
-- **并行处理**: 利用 [Rayon](https://github.com/rayon-rs/rayon) 库，充分利用多核 CPU 并行转换文件，极大地缩短了处理时间。
-- **依赖检查**: 启动时自动检查 `ffmpeg` 是否存在于系统 PATH 中。
-- **递归扫描**: 自动扫描指定文件夹及其所有子文件夹中的 `.wav` 文件。
-- **美观的进度条**: 使用 [Indicatif](httpss://github.com/console-rs/indicatif) 库，在转换过程中显示一个清晰、美观的进度条。
-- **交互式清理**: 转换完成后，用户可以选择是否要删除原始的 `.wav` 文件。
-- **详细报告**: 任务结束后，清晰地报告成功和失败的文件列表。
-- **可配置压缩级别**: 用户可以自定义 FLAC 的压缩级别（0-12），以在速度和文件大小之间进行权衡。
+- 并行转换：可通过 `--jobs` 控制并发。
+- 安全默认：
+  - `--no-overwrite` 默认 `true`（不覆盖现有输出）。
+  - `--reject-symlink` 默认 `true`（拒绝写入符号链接输出）。
+  - `--strict-walk` 默认 `true`（扫描遇到遍历错误直接失败）。
+- 交互与非交互两种模式：
+  - 交互式输入目录/压缩级别。
+  - 非交互参数：`--input`、`--compression`、`--delete-source`、`--yes`。
+- 转换韧性：
+  - `--timeout-seconds` 单文件超时。
+  - `--retry` 失败重试次数。
+- 文件筛选：
+  - `--include-glob` / `--exclude-glob`
+  - `--min-size-bytes` / `--max-size-bytes`
+  - 扩展名匹配大小写不敏感（`.wav` / `.WAV` 均支持）。
+- 审计与恢复：
+  - `--report-json` / `--report-csv` 生成报告。
+  - `--resume-from` 或 `--resume`（基于 `--report-json`）断点续跑。
 
-## ⚙️ 先决条件
+## 先决条件
 
-在运行此工具之前，您必须在您的系统上安装 **FFmpeg**。
+需要系统已安装 `ffmpeg` 且命令可直接执行：
 
-- **在 macOS 上 (使用 Homebrew):**
-  ```bash
-  brew install ffmpeg
-  ```
-- **在 Debian/Ubuntu 上:**
-  ```bash
-  sudo apt update && sudo apt install ffmpeg
-  ```
-- **在 Windows 上 (使用 Chocolatey):**
-  ```bash
-  choco install ffmpeg
-  ```
+```bash
+ffmpeg -version
+```
 
-安装后，请确保 `ffmpeg` 命令可以在您的终端中直接运行。您可以通过运行 `ffmpeg -version` 来验证。
+## 安装与构建
 
-## 🚀 如何使用
+```bash
+cargo build --release
+```
 
-1.  **克隆或下载项目:**
-    ```bash
-    git clone <repository-url>
-    cd wav-to-flac-rs
-    ```
+可执行文件位于：
 
-2.  **编译项目:**
-    ```bash
-    cargo build --release
-    ```
-    编译后的可执行文件将位于 `./target/release/` 目录下。
+```bash
+./target/release/wav-to-flac-rs
+```
 
-3.  **运行工具:**
-    ```bash
-    ./target/release/wav-to-flac-rs
-    ```
+## 快速开始
 
-4.  **按照提示操作:**
-    - 程序会首先检查 FFmpeg 环境。
-    - 然后，它会提示您输入要扫描的文件夹的绝对路径。
-    - 接着，它会要求您输入 FLAC 压缩级别（0-12）。
-    - 找到所有 `.wav` 文件后，转换将自动开始。
-    - 转换完成后，程序会询问您是否要删除原始文件。
+### 交互模式
 
-    **示例会话:**
-    ```
-    正在检查 FFmpeg 环境...
-    FFmpeg 环境正常。
-    请输入要扫描的文件夹绝对路径: /Users/bob/Music/MyRecordings
-    请输入 FLAC 压缩级别 (0-12, 默认 8): 10
+```bash
+./target/release/wav-to-flac-rs
+```
 
-    正在扫描文件夹: /Users/bob/Music/MyRecordings
-    成功找到 5 个 .wav 文件，准备开始转换...
+### 非交互模式（推荐用于自动化）
 
-    --- 开始并行转换 (利用所有CPU核心) ---
-     [00:00:01] [########################################] 5/5 (100%)
+```bash
+./target/release/wav-to-flac-rs \
+  --input /path/to/wavs \
+  --compression 8 \
+  --jobs 4 \
+  --timeout-seconds 60 \
+  --retry 2 \
+  --report-json ./reports/run.json \
+  --report-csv ./reports/run.csv
+```
 
-    --- 转换结果报告 ---
-    总计: 5 个成功, 0 个失败。
+### 过滤示例
 
-    所有文件转换完成。
-    是否要删除所有原始的 .wav 文件? (y/n): y
+```bash
+./target/release/wav-to-flac-rs \
+  --input /path/to/wavs \
+  --include-glob "album_a/*.wav" \
+  --exclude-glob "album_a/tmp_*" \
+  --min-size-bytes 4096 \
+  --max-size-bytes 200000000
+```
 
-    --- 开始删除原始 .wav 文件 ---
-    [✓] 已删除: /Users/bob/Music/MyRecordings/rec1.wav
-    ...
-    --- 删除完成。共删除了 5 个文件。 ---
+### 断点续跑示例
 
-    程序执行完毕。
-    ```
+```bash
+./target/release/wav-to-flac-rs \
+  --input /path/to/wavs \
+  --report-json ./reports/run.json \
+  --resume
+```
 
-## 🤝 贡献
+或显式指定历史报告：
 
-欢迎提交 Pull Requests 或报告 Issues 来改进这个项目。
+```bash
+./target/release/wav-to-flac-rs \
+  --input /path/to/wavs \
+  --resume-from ./reports/previous.json
+```
+
+## 关键参数
+
+- `--input <DIR>`：扫描目录。
+- `--compression <0-12>`：FLAC 压缩级别。
+- `--jobs <N>`：并发数（默认可用 CPU 数）。
+- `--timeout-seconds <SECONDS>`：单文件超时。
+- `--retry <N>`：失败重试次数。
+- `--delete-source`：转换成功后删除源 WAV。
+- `--yes`：自动同意交互确认。
+- `--no-overwrite <BOOL>`：默认 `true`。
+- `--reject-symlink <BOOL>`：默认 `true`。
+- `--strict-walk <BOOL>`：默认 `true`。
+- `--report-json <PATH>`：输出 JSON 报告。
+- `--report-csv <PATH>`：输出 CSV 报告。
+- `--resume-from <PATH>`：从历史 JSON 报告恢复。
+- `--resume`：使用当前 `--report-json` 作为恢复来源。
+
+## 测试与验收
+
+```bash
+cargo test
+cargo clippy --all-targets --all-features
+```
+
+当前项目已覆盖以下关键场景：
+
+- EOF 输入处理（避免死循环）。
+- no-overwrite 跳过逻辑。
+- symlink 输出路径拒绝写入。
+- 失败重试计数。
+- 超时失败路径。
+- 过滤与大小写扩展名匹配。
+- 删除确认交互逻辑。
+- 报告写入与断点续跑加载。

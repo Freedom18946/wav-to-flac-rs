@@ -4,8 +4,10 @@
 //! 它的职责非常单一和明确。
 
 // 从我们的核心库中导入 `run` 函数。
-use wav_to_flac_rs::run;
+use clap::Parser;
 use log::error;
+use wav_to_flac_rs::app::config::CliArgs;
+use wav_to_flac_rs::run;
 
 /// `main` 函数是所有 Rust 二进制程序的起点。
 fn main() {
@@ -21,7 +23,8 @@ fn main() {
     // 调用库中定义的 `run` 函数来启动应用程序的全部逻辑。
     // `if let Err(e) = run()` 是处理 `Result` 的一种标准模式。
     // 如果 `run()` 返回一个 `Err`，我们就在这里捕获它。
-    if let Err(e) = run() {
+    let cli = CliArgs::parse();
+    if let Err(e) = run(cli) {
         // 使用 `error!` 宏记录下这个顶层错误。
         // 这个错误信息会非常友好，因为它是由我们定义的 `AppError` 中的 `#[error("...")]` 宏生成的。
         error!("程序遇到严重错误: {e}");

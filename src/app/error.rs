@@ -4,8 +4,8 @@
 //! 使用 `thiserror` 库可以方便地将标准库错误（如 `std::io::Error`）转换为自定义错误类型，
 //! 并为每种错误提供清晰、统一的错误信息。
 
-use thiserror::Error;
 use std::io;
+use thiserror::Error;
 
 /// `AppError` 枚举定义了应用中所有预期的错误类型。
 ///
@@ -25,4 +25,24 @@ pub enum AppError {
     /// 直接使用 `?`，编译器会自动完成转换。
     #[error("IO 错误: {0}")]
     Io(#[from] io::Error),
+
+    /// 命令行或运行时配置错误。
+    #[error("配置错误: {0}")]
+    Config(String),
+
+    /// Glob 模式无效。
+    #[error("Glob 模式无效: {0}")]
+    Glob(#[from] globset::Error),
+
+    /// JSON 处理错误。
+    #[error("JSON 处理错误: {0}")]
+    Json(#[from] serde_json::Error),
+
+    /// CSV 处理错误。
+    #[error("CSV 处理错误: {0}")]
+    Csv(#[from] csv::Error),
+
+    /// 历史报告读取失败或格式不匹配。
+    #[error("报告错误: {0}")]
+    Report(String),
 }

@@ -1,12 +1,27 @@
 //! # 用户交互模块
-//! 
+//!
 //! 封装了所有需要从命令行直接获取用户输入的函数。
 //! 这使得主逻辑与具体的输入方式解耦，未来如果需要改为图形界面或配置文件，
 //! 只需修改这个模块即可。
 
+use log::{error, info};
 use std::io::{self, Write};
 use std::path::PathBuf;
-use log::{error, info};
+
+fn read_line_checked(prompt: &str) -> Result<String, io::Error> {
+    print!("{prompt}");
+    io::stdout().flush()?;
+
+    let mut value = String::new();
+    let bytes = io::stdin().read_line(&mut value)?;
+    if bytes == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "标准输入已关闭，无法继续读取用户输入",
+        ));
+    }
+    Ok(value.trim().to_string())
+}
 
 /// 提示用户输入一个要扫描的文件夹的绝对路径。
 ///
@@ -22,19 +37,9 @@ use log::{error, info};
 /// - 使用 `io::stdout().flush()` 确保提示信息在读取用户输入之前被立即显示在终端上。
 pub fn get_user_input_path() -> Result<PathBuf, io::Error> {
     loop {
-        // 打印提示信息到标准输出
-        print!("请输入要扫描的文件夹绝对路径: ");
-        // 刷新标准输出缓冲区，确保提示信息能立即显示
-        io::stdout().flush()?;
-
-        let mut path_str = String::new();
-        // 从标准输入读取一行用户输入
-        io::stdin().read_line(&mut path_str)?;
-
-        // `trim()` 用于移除用户输入字符串两端的空白字符（如换行符 `\n`）
-        let trimmed_path = path_str.trim();
+        let trimmed_path = read_line_checked("请输入要扫描的文件夹绝对路径: ")?;
         // 将字符串路径转换为 `PathBuf` 类型，这是一个拥有所有权的路径表示
-        let path = PathBuf::from(trimmed_path);
+        let path = PathBuf::from(&trimmed_path);
 
         // 检查路径是否存在并且是一个目录
         if path.is_dir() {
@@ -42,7 +47,10 @@ pub fn get_user_input_path() -> Result<PathBuf, io::Error> {
             return Ok(path);
         } else {
             // 如果路径无效，则通过 `log::error!` 记录一条错误日志，并继续下一次循环
-            error!("'{trimmed_path}' 不是一个有效的文件夹或不存在，请重新输入。");
+            error!(
+                "'{}' 不是一个有效的文件夹或不存在，请重新输入。",
+                trimmed_path
+            );
         }
     }
 }
@@ -61,12 +69,7 @@ pub fn get_user_input_path() -> Result<PathBuf, io::Error> {
 /// - 如果用户输入了非数字或超出范围（0-12）的数字，会打印错误信息并要求重新输入。
 pub fn get_compression_level() -> Result<u8, io::Error> {
     loop {
-        print!("请输入 FLAC 压缩级别 (0-12, 默认 8): ");
-        io::stdout().flush()?;
-
-        let mut level_str = String::new();
-        io::stdin().read_line(&mut level_str)?;
-        let trimmed_level = level_str.trim();
+        let trimmed_level = read_line_checked("请输入 FLAC 压缩级别 (0-12, 默认 8): ")?;
 
         // 如果用户没有输入任何内容（直接回车），则返回默认值
         if trimmed_level.is_empty() {
