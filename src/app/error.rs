@@ -42,6 +42,13 @@ pub enum AppError {
     #[error("CSV 处理错误: {0}")]
     Csv(#[from] csv::Error),
 
+    #[error("批次未完成：转换失败 {conversion}，扫描错误 {scan}，清理未完成 {cleanup}")]
+    Incomplete {
+        conversion: usize,
+        scan: usize,
+        cleanup: usize,
+    },
+
     /// 历史报告读取失败或格式不匹配。
     #[error("报告错误: {0}")]
     Report(String),

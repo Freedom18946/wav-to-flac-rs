@@ -9,3 +9,7 @@ pub mod ffmpeg;
 pub mod files;
 pub mod interaction;
 pub mod report;
+
+pub(crate) mod media;
+pub(crate) mod paths;
+pub(crate) mod process;

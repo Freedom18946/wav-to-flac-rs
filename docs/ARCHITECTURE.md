@@ -1,85 +1,25 @@
 # 架构说明
 
-本文档描述 `wav-to-flac-rs` 的模块职责、执行流程和安全策略。
-
-## 目录结构
-
-```text
-.
-├── Cargo.toml
-├── src/
-│   ├── main.rs
-│   ├── lib.rs
-│   └── app/
-│       ├── mod.rs
-│       ├── config.rs
-│       ├── error.rs
-│       ├── interaction.rs
-│       ├── files.rs
-│       ├── ffmpeg.rs
-│       └── report.rs
-├── tests/
-└── docs/
-```
+`main.rs` 解析 CLI 参数并将顶层错误转成非零退出码。`lib.rs` 编排扫描、续跑、转换、报告与源文件清理。
 
 ## 模块职责
 
-- `main.rs`
-  - 初始化日志。
-  - 解析 CLI 参数（`clap`）。
-  - 调用 `run(cli)`。
+- `config.rs` 定义参数及验证规则。`interaction.rs` 处理交互模式输入和 EOF。
+- `files.rs` 递归扫描 WAV 并应用 glob 和大小过滤。严格扫描遇到错误会终止批次，非严格扫描会记录错误并继续处理已匹配的文件。
+- `ffmpeg.rs` 为整批文件规划目标，控制并行度、重试和发布。每次尝试使用位于目标目录内的临时文件。
+- `process.rs` 为子进程关闭标准输入，收集错误输出，并在达到单文件期限时终止和回收 FFmpeg。
+- `media.rs` 校验 WAV 容器及 PCM 帧边界，比对源文件与暂存 FLAC 的声道数、采样率、帧数和解码样本。能完整还原时，使用 FLAC 外来元数据块存储 WAV 容器的原始字节。
+- `paths.rs` 提供路径解析、原生路径的报告编码、文件身份和指纹检查。
+- `report.rs` 原子写入 JSON/CSV，保存和加载版本化续跑检查点。
 
-- `lib.rs`
-  - 顶层编排：
-    1. 参数校验与 FFmpeg 检查。
-    2. 解析输入目录与压缩级别（交互/非交互）。
-    3. 文件扫描与过滤。
-    4. 断点续跑跳过。
-    5. 并行转换。
-    6. 审计报告输出（JSON/CSV）。
-    7. 可选删除源文件。
+## 数据流
 
-- `app/config.rs`
-  - 定义 CLI 参数结构 `CliArgs`。
-  - 提供参数校验与运行期选项转换（扫描选项、转换选项）。
+1. 扫描目录，并在写入前检查报告路径与媒体路径。
+2. 规划 FLAC 输出，检查重复目标及已存在的文件别名。
+3. 续跑时验证历史压缩级别及输入、输出摘要。匹配的检查点随新报告保留。
+4. 将 WAV 转换到独立临时目录，校验样本及参数，并归档可恢复的容器元数据。
+5. 同步暂存 FLAC 并原子发布。默认使用不覆盖现存文件的发布操作。
+6. 写入本轮结果和续跑检查点。请求清理时，核对源文件身份、源 WAV 及成品指纹，记录清理结果。
+7. 清理开始前把源文件移入同目录的独立恢复目录。若复核失败，尝试无覆盖恢复原名，无法恢复时在报告中记录恢复位置。
 
-- `app/files.rs`
-  - 目录递归扫描（`walkdir`）。
-  - 大小写不敏感 `.wav` 识别。
-  - include/exclude glob 和大小过滤。
-  - 严格/非严格遍历错误处理。
-  - 删除确认与源文件删除逻辑（可测试）。
-
-- `app/ffmpeg.rs`
-  - `ffmpeg` 可用性检查。
-  - 并行转换执行（`rayon` + `indicatif` 进度条）。
-  - 安全策略：拒绝 symlink 输出、默认不覆盖。
-  - 资源控制：`jobs`、超时、重试。
-  - 结果模型：`success/failure/skipped` + 尝试次数 + 耗时 + 错误信息。
-
-- `app/report.rs`
-  - JSON/CSV 报告输出。
-  - 从 JSON 报告加载历史成功输入集合，实现断点续跑。
-
-- `app/interaction.rs`
-  - 交互式输入读取。
-  - EOF 安全处理（避免空输入死循环）。
-
-- `app/error.rs`
-  - 统一错误类型（I/O、配置、glob、JSON、CSV、报告错误等）。
-
-## 安全策略（默认开启）
-
-- `no-overwrite=true`：存在同名输出时跳过，防止误覆盖。
-- `reject-symlink=true`：输出路径为符号链接时拒绝写入，防止链接劫持。
-- `strict-walk=true`：遍历错误直接失败，防止静默漏扫。
-
-## 关键数据流
-
-1. CLI/交互输入 -> `CliArgs`
-2. `CliArgs` -> `ScanOptions` + `ConversionOptions`
-3. `find_wav_files` -> 输入文件列表
-4. `load_successful_inputs` -> 断点续跑跳过集
-5. `convert_files_to_flac` -> `Vec<ConversionResult>`
-6. `write_json_report` / `write_csv_report`
-7. `delete_wav_files`（可选）
+源文件删除与报告更新跨多个文件操作。清理开始前发布的 JSON 以 `cleanup_pending` 标记未写回的清理结果，便于识别中断批次。每份报告独立原子写入。

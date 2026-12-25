@@ -20,7 +20,13 @@ fn read_line_checked(prompt: &str) -> Result<String, io::Error> {
             "标准输入已关闭，无法继续读取用户输入",
         ));
     }
-    Ok(value.trim().to_string())
+    if value.ends_with('\n') {
+        value.pop();
+        if value.ends_with('\r') {
+            value.pop();
+        }
+    }
+    Ok(value)
 }
 
 /// 提示用户输入一个要扫描的文件夹的绝对路径。
@@ -72,13 +78,13 @@ pub fn get_compression_level() -> Result<u8, io::Error> {
         let trimmed_level = read_line_checked("请输入 FLAC 压缩级别 (0-12, 默认 8): ")?;
 
         // 如果用户没有输入任何内容（直接回车），则返回默认值
-        if trimmed_level.is_empty() {
+        if trimmed_level.trim().is_empty() {
             info!("用户未输入压缩级别，使用默认值 8。");
             return Ok(8);
         }
 
         // 尝试将用户输入的字符串解析为 u8 类型的整数
-        match trimmed_level.parse::<u8>() {
+        match trimmed_level.trim().parse::<u8>() {
             // 解析成功，并且数字在 0 到 12 的范围内
             Ok(level) if (0..=12).contains(&level) => {
                 info!("用户设定压缩级别为: {level}");

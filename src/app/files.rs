@@ -7,7 +7,7 @@ use std::fs;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 
-use globset::{Glob, GlobSet, GlobSetBuilder};
+use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use log::{debug, error, info, warn};
 use walkdir::WalkDir;
 
@@ -41,7 +41,7 @@ pub fn compile_glob_set(patterns: &[String]) -> Result<Option<GlobSet>, globset:
 
     let mut builder = GlobSetBuilder::new();
     for pattern in patterns {
-        builder.add(Glob::new(pattern)?);
+        builder.add(GlobBuilder::new(pattern).literal_separator(true).build()?);
     }
     Ok(Some(builder.build()?))
 }
@@ -119,7 +119,7 @@ pub fn prompt_delete_confirmation<R: BufRead, W: Write>(
     writer: &mut W,
 ) -> Result<bool, io::Error> {
     loop {
-        write!(writer, "是否要删除所有原始的 .wav 文件? (y/n): ")?;
+        write!(writer, "是否要删除已完整归档的源 WAV? (y/n): ")?;
         writer.flush()?;
 
         let mut line = String::new();
@@ -147,16 +147,14 @@ pub fn delete_wav_files(files_to_delete: &[PathBuf]) -> Result<CleanupSummary, i
     let mut summary = CleanupSummary::default();
 
     for path in files_to_delete {
-        if !path.exists() {
-            warn!("尝试删除一个不存在的文件: {}", path.display());
-            summary.missing += 1;
-            continue;
-        }
-
         match fs::remove_file(path) {
             Ok(_) => {
                 info!("[✓] 已删除: {}", path.display());
                 summary.deleted += 1;
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                warn!("源文件不存在: {}", path.display());
+                summary.missing += 1;
             }
             Err(e) => {
                 error!("[✗] 错误: 删除 {} 失败: {}", path.display(), e);
@@ -180,16 +178,15 @@ fn is_wav_file(path: &Path) -> bool {
 
 fn matches_filters(path: &Path, root_path: &Path, file_size: u64, options: &ScanOptions) -> bool {
     let relative_path = path.strip_prefix(root_path).unwrap_or(path);
-    let relative = relative_path.to_string_lossy();
 
     if let Some(include_set) = &options.include_set {
-        if !include_set.is_match(relative.as_ref()) {
+        if !include_set.is_match(relative_path) {
             return false;
         }
     }
 
     if let Some(exclude_set) = &options.exclude_set {
-        if exclude_set.is_match(relative.as_ref()) {
+        if exclude_set.is_match(relative_path) {
             return false;
         }
     }

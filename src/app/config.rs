@@ -45,7 +45,7 @@ pub struct CliArgs {
     #[arg(long, value_name = "N")]
     pub jobs: Option<usize>,
 
-    /// 单文件超时（秒）
+    /// 单文件总时限，含转换、校验和重试（秒）
     #[arg(long, value_name = "SECONDS", value_parser = clap::value_parser!(u64).range(1..))]
     pub timeout_seconds: Option<u64>,
 
@@ -69,11 +69,11 @@ pub struct CliArgs {
     #[arg(long, value_name = "BYTES")]
     pub max_size_bytes: Option<u64>,
 
-    /// 直接删除成功转换后的源 WAV（不再询问）
+    /// 删除样本和元数据均已验证并完整归档的源 WAV
     #[arg(long, default_value_t = false)]
     pub delete_source: bool,
 
-    /// 自动同意交互确认（例如删除源文件）
+    /// 自动同意交互模式中的删除确认
     #[arg(long, default_value_t = false)]
     pub yes: bool,
 
@@ -96,6 +96,12 @@ pub struct CliArgs {
 
 impl CliArgs {
     pub fn validate(&self) -> Result<(), AppError> {
+        if self.compression.is_some_and(|level| level > 12)
+            || self.timeout_seconds == Some(0)
+            || self.retry == u32::MAX
+        {
+            return Err(AppError::Config("压缩级别、超时或重试次数无效".into()));
+        }
         if let (Some(min), Some(max)) = (self.min_size_bytes, self.max_size_bytes) {
             if min > max {
                 return Err(AppError::Config(
@@ -160,5 +166,12 @@ impl CliArgs {
 }
 
 pub fn canonicalize_dir(path: PathBuf) -> Result<PathBuf, io::Error> {
-    std::fs::canonicalize(path)
+    let path = std::fs::canonicalize(path)?;
+    if !std::fs::metadata(&path)?.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "输入路径必须是目录",
+        ));
+    }
+    Ok(path)
 }

@@ -143,7 +143,13 @@ fn test_reject_symlink_output() {
     #[cfg(unix)]
     std::os::unix::fs::symlink(&target, &flac_file).unwrap();
     #[cfg(windows)]
-    std::os::windows::fs::symlink_file(&target, &flac_file).unwrap();
+    if let Err(err) = std::os::windows::fs::symlink_file(&target, &flac_file) {
+        if err.raw_os_error() == Some(1314) {
+            eprintln!("跳过 Windows 符号链接测试，当前帐户缺少创建权限");
+            return;
+        }
+        panic!("创建测试符号链接失败: {err}");
+    }
 
     let mut options = base_conversion_options();
     options.overwrite = true;

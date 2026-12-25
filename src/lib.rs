@@ -1,219 +1,159 @@
-//! # WAV to FLAC Converter Pro - 核心库
-//!
-//! 负责组装参数、扫描、转换、报告与清理流程。
+//! Scanning, conversion, restart and source cleanup orchestration.
 
 pub mod app;
 
-use std::collections::HashSet;
-use std::io;
-use std::io::IsTerminal;
-use std::path::{Path, PathBuf};
+use std::collections::BTreeMap;
+use std::io::{self, IsTerminal};
 
-use log::{debug, error, info, warn};
+use log::{error, info};
 
-use crate::app::config::{canonicalize_dir, CliArgs};
-use crate::app::error::AppError;
-use crate::app::ffmpeg::{
-    check_ffmpeg_exists, convert_files_to_flac, ConversionResult, ConversionStatus,
-};
-use crate::app::files::{
-    compile_glob_set, delete_wav_files, find_wav_files, prompt_delete_confirmation,
-};
-use crate::app::interaction::{get_compression_level, get_user_input_path};
-use crate::app::report::{
-    load_successful_inputs, write_csv_report, write_json_report, AuditReport,
-};
+use app::config::{canonicalize_dir, CliArgs};
+use app::error::AppError;
+use app::ffmpeg::{check_ffmpeg_exists, convert_batch, remove_verified_source, ConversionStatus};
+use app::files::{compile_glob_set, find_wav_files, prompt_delete_confirmation};
+use app::interaction::{get_compression_level, get_user_input_path};
+use app::report::{load_checkpoints, CleanupEntry, ReportSummary, Reports, RunReport};
 
 pub fn run(cli: CliArgs) -> Result<(), AppError> {
     cli.validate()?;
-    check_ffmpeg_exists()?;
 
-    let root_input_path = match &cli.input {
+    let root = canonicalize_dir(match &cli.input {
         Some(path) => path.clone(),
         None => get_user_input_path()?,
-    };
-    let root_path = canonicalize_dir(root_input_path)?;
-
-    let compression_level = match cli.compression {
+    })?;
+    let compression = match cli.compression {
         Some(level) => level,
-        None if cli.input.is_some() => {
-            let default_level = cli.resolve_compression();
-            info!("未指定压缩级别，使用默认值 {default_level}。");
-            default_level
-        }
+        None if cli.input.is_some() => cli.resolve_compression(),
         None => get_compression_level()?,
     };
 
-    let include_set = compile_glob_set(&cli.include_globs)?;
-    let exclude_set = compile_glob_set(&cli.exclude_globs)?;
-    let scan_options = cli.to_scan_options(include_set, exclude_set);
-
-    let scan_outcome = find_wav_files(&root_path, &scan_options)?;
-    let mut wav_files = scan_outcome.files;
+    let options = cli.to_scan_options(
+        compile_glob_set(&cli.include_globs)?,
+        compile_glob_set(&cli.exclude_globs)?,
+    );
+    let scan = find_wav_files(&root, &options)?;
     info!(
-        "扫描结果: 共匹配 {} 个 WAV，过滤掉 {} 个，遍历错误 {} 个",
-        wav_files.len(),
-        scan_outcome.filtered_out,
-        scan_outcome.walk_errors.len()
+        "扫描结果: 匹配 {} 个 WAV，过滤 {} 个，遍历错误 {} 个",
+        scan.files.len(),
+        scan.filtered_out,
+        scan.walk_errors.len()
     );
 
-    let mut results: Vec<ConversionResult> = Vec::new();
+    let resume = cli.resolve_resume_source();
+    let previous = resume
+        .as_deref()
+        .map(|path| load_checkpoints(path, cli.resume_from.is_none()))
+        .transpose()?
+        .unwrap_or_default();
+    let reports = Reports::prepare(
+        cli.report_json.as_deref(),
+        cli.report_csv.as_deref(),
+        resume.as_deref(),
+        &scan.files,
+    )?;
+    if !scan.files.is_empty() {
+        check_ffmpeg_exists()?;
+    }
 
-    let resume_source = cli.resolve_resume_source();
-    let resume_success_set = match resume_source {
-        Some(ref path) => {
-            let loaded = load_successful_inputs(path)?;
-            info!(
-                "断点续跑: 从 {} 加载到 {} 个历史成功项",
-                path.display(),
-                loaded.len()
-            );
-            loaded
+    let completed = convert_batch(
+        &scan.files,
+        &cli.to_conversion_options(compression),
+        &previous,
+    );
+    let mut checkpoints: BTreeMap<_, _> = previous.into_iter().collect();
+    let mut entries = Vec::with_capacity(completed.len());
+    let mut candidates = Vec::new();
+    for item in completed {
+        if let Some(checkpoint) = item.checkpoint {
+            checkpoints.insert(checkpoint.input.clone(), checkpoint);
         }
-        None => HashSet::new(),
-    };
+        if let Some(verified) = item.verified {
+            candidates.push((entries.len(), verified));
+        }
+        let entry = item.result;
+        match entry.status {
+            ConversionStatus::Success => info!(
+                "成功: {} -> {}",
+                entry.input.display(),
+                entry.output.display()
+            ),
+            ConversionStatus::Failure => error!(
+                "失败: {}: {}",
+                entry.input.display(),
+                entry.error.as_deref().unwrap_or_default()
+            ),
+            ConversionStatus::Skipped => info!(
+                "跳过: {}: {}",
+                entry.input.display(),
+                entry.error.as_deref().unwrap_or_default()
+            ),
+        }
+        entries.push(entry);
+    }
 
-    if !resume_success_set.is_empty() {
-        let mut retained_files = Vec::with_capacity(wav_files.len());
-        for input in wav_files {
-            if resume_success_set.contains(&input) {
-                results.push(ConversionResult {
-                    input: input.clone(),
-                    output: input.with_extension("flac"),
-                    status: ConversionStatus::Skipped,
-                    attempts: 0,
-                    duration_ms: 0,
-                    error: Some("断点续跑：历史报告中已成功，跳过".to_string()),
+    let mut report = RunReport {
+        entries: &entries,
+        checkpoints: &checkpoints,
+        scan_errors: &scan.walk_errors,
+        cleanup: &[],
+        cleanup_pending: !candidates.is_empty()
+            && (cli.delete_source || (cli.input.is_none() && io::stdin().is_terminal())),
+    };
+    reports.write(&scan.files, &report)?;
+
+    let mut cleanup = Vec::new();
+    let mut cleanup_failed = 0;
+    if report.cleanup_pending {
+        if confirms_cleanup(&cli)? {
+            for (index, verified) in candidates {
+                let checkpoint = &checkpoints[&entries[index].input];
+                let (status, reason) = match remove_verified_source(&verified, checkpoint) {
+                    Ok(true) => ("deleted", None),
+                    Ok(false) => ("retained", Some("源 WAV 的容器或元数据无法完整归档".into())),
+                    Err(err) => ("failure", Some(err)),
+                };
+                if let Some(reason) = &reason {
+                    cleanup_failed += 1;
+                    error!(
+                        "保留或清理源文件失败: {}: {reason}",
+                        checkpoint.input.display()
+                    );
+                } else {
+                    info!("已删除源文件: {}", checkpoint.input.display());
+                }
+                cleanup.push(CleanupEntry {
+                    input: checkpoint.input.clone(),
+                    status,
+                    error: reason,
                 });
-            } else {
-                retained_files.push(input);
             }
         }
-        wav_files = retained_files;
+        report.cleanup = &cleanup;
+        report.cleanup_pending = false;
+        reports.write(&scan.files, &report)?;
     }
 
-    if wav_files.is_empty() {
-        warn!("没有需要转换的文件。");
-    } else {
-        info!("成功找到 {} 个待转换文件，准备开始转换...", wav_files.len());
-        let conversion_options = cli.to_conversion_options(compression_level);
-        let mut converted = convert_files_to_flac(&wav_files, &conversion_options);
-        results.append(&mut converted);
-    }
-
-    log_conversion_summary(&results);
-    write_reports_if_requested(&cli, &results)?;
-    maybe_cleanup_sources(&cli, &results)?;
-
-    info!("\n程序执行完毕。");
-    Ok(())
-}
-
-fn log_conversion_summary(results: &[ConversionResult]) {
-    info!("\n--- 转换结果报告 ---");
-    for result in results {
-        match result.status {
-            ConversionStatus::Success => {
-                debug!(
-                    "[+] 成功: {} -> {} (attempts: {}, {} ms)",
-                    result.input.display(),
-                    result.output.display(),
-                    result.attempts,
-                    result.duration_ms
-                );
-            }
-            ConversionStatus::Failure => {
-                error!(
-                    "[-] 失败: {}\n    原因: {}",
-                    result.input.display(),
-                    result.error.as_deref().unwrap_or("未知错误")
-                );
-            }
-            ConversionStatus::Skipped => {
-                info!(
-                    "[=] 跳过: {} ({})",
-                    result.input.display(),
-                    result.error.as_deref().unwrap_or("无")
-                );
-            }
-        }
-    }
-
-    let success = results
-        .iter()
-        .filter(|r| r.status == ConversionStatus::Success)
-        .count();
-    let failed = results
-        .iter()
-        .filter(|r| r.status == ConversionStatus::Failure)
-        .count();
-    let skipped = results
-        .iter()
-        .filter(|r| r.status == ConversionStatus::Skipped)
-        .count();
-
+    let summary = ReportSummary::count(&entries);
     info!(
-        "\n总计: {} 个成功, {} 个失败, {} 个跳过。",
-        success, failed, skipped
+        "总计: {} 个成功，{} 个失败，{} 个跳过",
+        summary.success, summary.failed, summary.skipped
     );
-}
 
-fn write_reports_if_requested(cli: &CliArgs, results: &[ConversionResult]) -> Result<(), AppError> {
-    if cli.report_json.is_none() && cli.report_csv.is_none() {
-        return Ok(());
+    if summary.failed != 0 || !scan.walk_errors.is_empty() || cleanup_failed != 0 {
+        return Err(AppError::Incomplete {
+            conversion: summary.failed,
+            scan: scan.walk_errors.len(),
+            cleanup: cleanup_failed,
+        });
     }
-
-    let report = AuditReport::from_results(results.to_vec());
-    if let Some(path) = &cli.report_json {
-        write_json_report(path, &report)?;
-        info!("已写入 JSON 报告: {}", path.display());
-    }
-    if let Some(path) = &cli.report_csv {
-        write_csv_report(path, results)?;
-        info!("已写入 CSV 报告: {}", path.display());
-    }
-
     Ok(())
 }
 
-fn maybe_cleanup_sources(cli: &CliArgs, results: &[ConversionResult]) -> Result<(), AppError> {
-    let successful_sources: Vec<PathBuf> = results
-        .iter()
-        .filter(|r| r.status == ConversionStatus::Success)
-        .map(|r| r.input.clone())
-        .collect();
-
-    if successful_sources.is_empty() {
-        warn!("没有成功转换的文件，跳过源文件清理。");
-        return Ok(());
+fn confirms_cleanup(cli: &CliArgs) -> Result<bool, AppError> {
+    if cli.delete_source || cli.yes {
+        return Ok(true);
     }
-
-    let should_delete = if cli.delete_source || cli.yes {
-        true
-    } else if io::stdin().is_terminal() {
-        let stdin = io::stdin();
-        let mut reader = stdin.lock();
-        let stdout = io::stdout();
-        let mut writer = stdout.lock();
-        prompt_delete_confirmation(&mut reader, &mut writer)?
-    } else {
-        false
-    };
-
-    if should_delete {
-        let summary = delete_wav_files(&successful_sources)?;
-        info!(
-            "清理完成: 删除 {}, 不存在 {}, 失败 {}",
-            summary.deleted, summary.missing, summary.failed
-        );
-    } else {
-        info!("未删除任何源文件。");
-    }
-
-    Ok(())
-}
-
-#[allow(dead_code)]
-fn _is_under_root(path: &Path, root: &Path) -> bool {
-    path.starts_with(root)
+    let mut reader = io::stdin().lock();
+    let mut writer = io::stdout().lock();
+    Ok(prompt_delete_confirmation(&mut reader, &mut writer)?)
 }
